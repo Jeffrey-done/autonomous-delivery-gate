@@ -1,9 +1,9 @@
 ---
-name: autonomous-delivery-gate
+name: autonoagent-delivery-gate
 description: 自主交付统一规程。适用于需要实际执行、跨步骤推进、修复重验、后台持续运行或以独立证据验收的任务。开工冻结契约，执行期间自主推进，统一闸门判定交付，遇真实权限关口或重复失败停机，由看门狗和台账保障持续性与可追溯性。
 ---
 
-# Autonomous Delivery Gate
+# Autonoagent Delivery Gate
 
 ## 1. 一个裁判原则
 
@@ -57,6 +57,18 @@ description: 自主交付统一规程。适用于需要实际执行、跨步骤�
 经验卡引用检查按已部署的契约扩展执行；扩展未上线前执行人工可核查的开工检查，不宣称已有硬校验。
 
 契约冻结后不得为迁就执行结果降低验收标准。目标或边界确需变化时，保留旧契约和证据，明确变更原因，按授权建立新版本。
+
+### 任务类型最低判据模板（硬校验）
+
+契约声明 `task_type` 时，`gate2.py` 在 init/verify 契约校验中强制下限，低于下限判 `INVALID`（`task_type_min_criteria:...`）。可选字段：`task_id`、`period_hours`（verdict 新鲜度周期）。不声明 `task_type` 的旧契约保持兼容，但新任务必须声明。
+
+| task_type | 别名 | 最低判据 |
+|---|---|---|
+| `file` | 文件 | ≥2 项，含 ≥1 文件判据且 ≥1 内容判据（file_contains/file_equals_json/ids_csv/json_path_equals），只查存在/新鲜不够 |
+| `service_deploy` | 服务部署/部署 | ≥2 项，含 ≥1 `http_*` 或 `cmd_*` 真实入口判据（从用户真实入口实测，不许只查文件） |
+| `account_claim` | 账号领取/注册 | ≥2 项，含 ≥1 `http_*` 或 `cmd_*` 证据判据（账号状态回读，不许只查本地文件） |
+| `scheduled_task` | 定时任务 | ≥2 项，含 ≥1 `file_fresh` 成功标志判据或 `http_*`/`cmd_*` 入口判据 |
+| `research` | 研究 | ≥2 项，含 ≥1 内容文件判据且 ≥1 来源判据（判据 id 含 `source`，或 file_contains 引用 `http`/`来源`） |
 
 ## 4. 执行 Loop
 
@@ -171,7 +183,15 @@ description: 自主交付统一规程。适用于需要实际执行、跨步骤�
 
 看门狗只在已授权、自愈范围内恢复；不得绕过 `BLOCKED`、过期批准或强制本人关口。
 
-## 9. 汇报
+看门狗注册表须与全部非系统定时任务对账（`scripts/registry.json`，与交付包副本保持一致）：每项要么有真实可查的成功标志（`file_fresh`/`cmd_exit0`/`http_status`/`file_contains`，标志文件须真实存在且由该任务更新，不拿无关文件冒充），要么标 `marker_status: pending` 并写明 `pending_reason`。watchdog 每次运行写心跳 `~/.cache/watchdog-heartbeat.json`；`watchdog.py --check-heartbeat` 供 healthcheck 调用，心跳缺失或超期（默认 26h）退出码 1 判 FAIL——看门狗自己死了也要被发现。
+
+## 9. verdict 强制消费与汇报
+
+`gate2.py verify` 每次运行都在任务目录写 `verdict.json`（`task_id`/契约哈希/`verified_at`/结果 PASS 或 FAIL/`status`/`task_type`/`period_hours`）；失败或 BLOCKED 的 verify 会覆写旧 PASS，不许残留过期成功凭证。
+
+**报完成前必须存在新鲜 verdict 且为 PASS**：先跑 `python3 gate2.py verdict-check TASK [--max-age-hours H]`（默认上限为契约 `period_hours`，未声明则 24h），退出码 0 才可报完成；缺失/过期/FAIL 退出码 1，哈希不符/畸形退出码 2。没有新鲜 PASS verdict 时只能报进度或阻塞，不得报完成。汇报中附 verdict 的 `verified_at` 与契约哈希前 8 位。
+
+## 10. 汇报
 
 只在下列节点主动汇报：
 
@@ -197,7 +217,7 @@ description: 自主交付统一规程。适用于需要实际执行、跨步骤�
 
 不汇报无意义的操作流水，不重复索要已有信息，不把请求批准包装成交付成功。
 
-## 10. 纠错与经验沉淀
+## 11. 纠错与经验沉淀
 
 发生以下情况时生成经验候选：
 
@@ -218,7 +238,7 @@ description: 自主交付统一规程。适用于需要实际执行、跨步骤�
 
 不得将未经验证的推测、一次性偶然结果或敏感原文直接固化为长期规则。
 
-## 11. 双指标记录与月度对比
+## 12. 双指标记录与月度对比
 
 使用 `ledger.py` 的 `CONTRACT`、`LEDGER.jsonl` 和 `metrics` 形成统一记录。
 
@@ -251,7 +271,7 @@ description: 自主交付统一规程。适用于需要实际执行、跨步骤�
 
 优化目标是：在交付质量、授权边界和安全性不下降的前提下，同时减少人工推动和 token 消耗。
 
-## 12. 命令速查
+## 13. 命令速查
 
 以下为子命令入口，任务参数、路径和选项以当前安装版本的 `--help` 为准。
 
@@ -259,7 +279,9 @@ description: 自主交付统一规程。适用于需要实际执行、跨步骤�
 |---|---|
 | `python3 gate2.py init` | 初始化并冻结交付契约 |
 | `python3 gate2.py status` | 查询闸门、失败及阻塞状态 |
-| `python3 gate2.py verify` | 提交或检查证据，执行统一验收 |
+| `python3 gate2.py verify` | 提交或检查证据，执行统一验收并写 verdict.json |
+| `python3 gate2.py verdict-check TASK` | 报完成前校验新鲜 PASS verdict（退出码 0 才可报完成） |
+| `python3 watchdog.py --check-heartbeat` | 看门狗心跳自检，超期 FAIL |
 | `python3 gate2.py approve` | 记录有明确范围和期限的人工批准 |
 | `python3 gate2.py unblock` | 满足解除条件后正式恢复 |
 | `python3 ledger.py resume-check` | 恢复前四态检查 |
@@ -268,15 +290,26 @@ description: 自主交付统一规程。适用于需要实际执行、跨步骤�
 | `python3 gate2.py --help` | 查询闸门完整参数 |
 | `python3 ledger.py --help` | 查询台账完整参数 |
 
-## 13. 交付前最后检查
+## 14. 交付前最后检查
 
 - [ ] 当前目标与冻结契约一致。
 - [ ] 已检查适用经验及已知限制。
 - [ ] 所有必要授权有效且未越界。
 - [ ] 每项验收条件具有本次对应的独立证据。
 - [ ] 修复后已重新验证受影响范围。
-- [ ] 统一闸门已明确判定通过。
+- [ ] 统一闸门已明确判定通过，且 `verdict-check` 退出码 0（新鲜 PASS verdict）。
 - [ ] 看门狗与台账状态符合实际结果。
 - [ ] 人工推动及 token 数据已记录或明确标记缺失。
 - [ ] 有价值的纠错已生成经验候选。
 - [ ] 汇报只陈述已证实的结果。
+
+## 15. 开工查经验（硬步骤，2026-12-29 经验库落地）
+
+整包任务开工、冻结契约前，必须查经验库 `~/memory/experience/INDEX.md`（一行一卡：触发词+结论+状态），按任务关键词匹配，命中读卡全文（正式卡在 `cards/`，候选卡在 `candidates/` 只作参考不作依据）。
+
+契约「已查经验」栏必填，二选一：
+
+- 命中：`已查经验: EC-001, EC-005（适用性: …，已转化为执行约束/验收项: …）`
+- 无命中：`已查经验: 无命中（已查 INDEX，关键词: …）`
+
+检索异常（INDEX 缺失/读不了）不得伪装无命中，须报告并先跑 `python3 ~/memory/experience/check_cards.py` 核卡库完整性。命中卡的执行落点（机器检查/skill 触发/recovery）必须实际执行，不只引用；任务结束在台账记命中卡 id 与是否有效，供命中计数与晋升/降级裁决。新增经验先入 `candidates/`，有执行落点且证据可核才晋升 `cards/`，按失败模式+根因去重。

@@ -16,6 +16,44 @@ from urllib.request import HTTPRedirectHandler, build_opener
 
 TIMEOUT = 10
 
+# Dead-man switch: every completed run stamps this file; healthcheck
+# calls --check-heartbeat so a silently dead watchdog is itself caught.
+DEFAULT_HEARTBEAT = Path.home() / ".cache" / "watchdog-heartbeat.json"
+DEFAULT_HEARTBEAT_MAX_AGE_HOURS = 26
+
+
+def write_heartbeat(path, report):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, {
+        "checked_at": report["checked_at"],
+        "summary": report["summary"],
+        "tasks": len(report["tasks"]),
+    })
+
+
+def check_heartbeat(path, max_age_hours=DEFAULT_HEARTBEAT_MAX_AGE_HOURS):
+    """Return (report, exit_code): 0 fresh, 1 missing/stale/malformed."""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        checked = datetime.fromisoformat(data["checked_at"])
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=timezone.utc)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"status": "FAIL", "detail": f"heartbeat unreadable: {exc}",
+                "path": str(path)}, 1
+    age = (datetime.now(timezone.utc) - checked).total_seconds() / 3600
+    fresh = 0 <= age <= max_age_hours
+    return {
+        "status": "OK" if fresh else "FAIL",
+        "detail": f"heartbeat age {age:.3f}h; limit {max_age_hours}h",
+        "path": str(path),
+        "checked_at": data["checked_at"],
+        "age_hours": round(age, 4),
+        "max_age_hours": max_age_hours,
+    }, 0 if fresh else 1
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -265,10 +303,27 @@ def run_watchdog(tasks, base, counts, pending_counts=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Check scheduled task markers.")
-    parser.add_argument("registry", type=Path)
+    parser.add_argument("registry", type=Path, nargs="?")
     parser.add_argument("--state", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--heartbeat", type=Path, default=DEFAULT_HEARTBEAT,
+                        help="heartbeat file written after each run "
+                             "(default ~/.cache/watchdog-heartbeat.json)")
+    parser.add_argument("--no-heartbeat", action="store_true",
+                        help="do not write the heartbeat file")
+    parser.add_argument("--check-heartbeat", action="store_true",
+                        help="only check heartbeat freshness; exit 1 if "
+                             "missing or older than --max-age-hours")
+    parser.add_argument("--max-age-hours", type=float,
+                        default=DEFAULT_HEARTBEAT_MAX_AGE_HOURS)
     args = parser.parse_args(argv)
+
+    if args.check_heartbeat:
+        report, code = check_heartbeat(args.heartbeat, args.max_age_hours)
+        print(json.dumps(report, ensure_ascii=False))
+        return code
+    if args.registry is None:
+        parser.error("registry is required unless --check-heartbeat")
 
     try:
         registry = args.registry.resolve()
@@ -306,6 +361,8 @@ def main(argv=None):
             })
             if args.report is not None:
                 atomic_json(args.report, report)
+            if not args.no_heartbeat:
+                write_heartbeat(args.heartbeat, report)
             print(json.dumps(report, ensure_ascii=False))
             return code
     except (OSError, ValueError, OverflowError) as exc:

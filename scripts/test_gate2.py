@@ -2757,5 +2757,158 @@ class Gate2Tests(unittest.TestCase):
         self.expect("verify", "CHECKS_PASS", 0)
 
 
+class TaskTypeTemplateAndVerdictTests(unittest.TestCase):
+    """Roundtable actions 2 (min criteria) and 7 (verdict consumption)."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def write_json(self, name, obj):
+        return self.write(name, json.dumps(obj, ensure_ascii=False, indent=2))
+
+    def read_json(self, name):
+        return json.loads((self.root / name).read_text(encoding="utf-8"))
+
+    def contract(self, checks, human=None, goal="test delivery"):
+        obj = {"goal": goal, "checks": checks,
+               "human": [] if human is None else human}
+        self.write_json("contract.json", obj)
+        return obj
+
+    def invoke(self, mode, **kwargs):
+        return gate2.run(self.root, mode, **kwargs)
+
+    def expect(self, mode, status, code, **kwargs):
+        result, actual = self.invoke(mode, **kwargs)
+        self.assertEqual(actual, code, msg=json.dumps(result, ensure_ascii=False))
+        self.assertEqual(result.get("status"), status,
+                         msg=json.dumps(result, ensure_ascii=False))
+        return result
+
+    def typed_contract(self, task_type, checks, **extra):
+        obj = {"goal": "typed", "task_type": task_type,
+               "checks": checks, "human": []}
+        obj.update(extra)
+        self.write_json("contract.json", obj)
+        return obj
+
+    FILE_CONTENT = {"id": "doc", "type": "file_contains",
+                    "path": "report.txt", "text": "ready"}
+    FILE_EXISTS = {"id": "exists", "type": "file_exists",
+                   "path": "report.txt"}
+    CMD = {"id": "entry", "type": "cmd_exit0",
+           "cmd": [sys.executable, "-c", "pass"], "timeout": 10}
+    HTTP = {"id": "svc", "type": "http_status",
+            "url": "http://127.0.0.1:9/health", "status": 200}
+    FRESH = {"id": "marker", "type": "file_fresh",
+             "path": "report.txt", "hours": 24}
+    SOURCE = {"id": "sources", "type": "file_contains",
+              "path": "report.txt", "text": "https://example.com"}
+
+    def test_file_type_floor(self):
+        self.write("report.txt", "ready")
+        self.typed_contract("file", [self.FILE_EXISTS])
+        self.expect("init", "INVALID", 2)  # too few + no content check
+        self.typed_contract("文件", [self.FILE_EXISTS, self.FILE_EXISTS | {"id": "e2"}])
+        self.expect("init", "INVALID", 2)  # no content-bearing check
+        self.typed_contract("file", [self.FILE_EXISTS, self.FILE_CONTENT])
+        self.expect("init", "FROZEN", 0)
+
+    def test_service_and_account_need_real_entry(self):
+        self.write("report.txt", "ready")
+        for task_type in ("service_deploy", "account_claim", "服务部署", "账号领取"):
+            self.typed_contract(task_type, [self.FILE_EXISTS, self.FILE_CONTENT])
+            result = self.expect("init", "INVALID", 2)
+            self.assertIn("task_type_min_criteria", result["reason"])
+        self.typed_contract("service_deploy", [self.FILE_CONTENT, self.HTTP])
+        self.expect("init", "FROZEN", 0)
+
+    def test_account_claim_cmd_evidence_ok(self):
+        self.write("report.txt", "ready")
+        self.typed_contract("account_claim", [self.FILE_CONTENT, self.CMD])
+        self.expect("init", "FROZEN", 0)
+        self.expect("verify", "CHECKS_PASS", 0)
+
+    def test_scheduled_task_needs_marker(self):
+        self.write("report.txt", "ready")
+        self.typed_contract("定时任务", [self.FILE_EXISTS, self.FILE_CONTENT])
+        self.expect("init", "INVALID", 2)
+        self.typed_contract("scheduled_task", [self.FILE_CONTENT, self.FRESH])
+        self.expect("init", "FROZEN", 0)
+
+    def test_research_needs_source_criterion(self):
+        self.write("report.txt", "ready https://example.com")
+        self.typed_contract("research", [self.FILE_EXISTS, self.FILE_CONTENT])
+        self.expect("init", "INVALID", 2)
+        self.typed_contract("研究", [self.FILE_CONTENT, self.SOURCE])
+        self.expect("init", "FROZEN", 0)
+
+    def test_unknown_task_type_invalid_and_legacy_ok(self):
+        self.write("report.txt", "ready")
+        self.typed_contract("whatever", [self.FILE_CONTENT, self.CMD])
+        self.expect("init", "INVALID", 2)
+        self.contract([self.FILE_CONTENT])  # no task_type: legacy floor
+        self.expect("init", "FROZEN", 0)
+
+    def test_verdict_written_and_fresh_check(self):
+        self.write("report.txt", "ready")
+        self.typed_contract("file", [self.FILE_EXISTS, self.FILE_CONTENT],
+                            task_id="demo-task", period_hours=24)
+        self.expect("init", "FROZEN", 0)
+        # no verdict yet
+        result, code = self.invoke("verdict-check")
+        self.assertEqual((result["status"], code), ("VERDICT_MISSING", 1))
+        self.expect("verify", "CHECKS_PASS", 0)
+        verdict = self.read_json("verdict.json")
+        self.assertEqual(verdict["task_id"], "demo-task")
+        self.assertEqual(verdict["result"], "PASS")
+        self.assertTrue(verdict["contract_hash"])
+        self.assertTrue(verdict["verified_at"])
+        result, code = self.invoke("verdict-check")
+        self.assertEqual((result["status"], code), ("VERDICT_PASS", 0))
+
+    def test_verdict_stale_and_hash_mismatch(self):
+        self.write("report.txt", "ready")
+        self.typed_contract("file", [self.FILE_EXISTS, self.FILE_CONTENT],
+                            period_hours=1)
+        self.expect("init", "FROZEN", 0)
+        self.expect("verify", "CHECKS_PASS", 0)
+        verdict = self.read_json("verdict.json")
+        verdict["verified_at"] = (
+            datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        self.write_json("verdict.json", verdict)
+        result, code = self.invoke("verdict-check")
+        self.assertEqual(code, 1)
+        self.assertFalse(result["fresh"])
+        # explicit wider window passes again
+        result, code = self.invoke("verdict-check", max_age_hours=3)
+        self.assertEqual((result["status"], code), ("VERDICT_PASS", 0))
+        verdict["contract_hash"] = "0" * 64
+        verdict["verified_at"] = datetime.now(timezone.utc).isoformat()
+        self.write_json("verdict.json", verdict)
+        result, code = self.invoke("verdict-check")
+        self.assertEqual((result["status"], code),
+                         ("VERDICT_HASH_MISMATCH", 2))
+
+    def test_failed_verify_overwrites_pass_verdict(self):
+        self.write("report.txt", "ready")
+        self.typed_contract("file", [self.FILE_EXISTS, self.FILE_CONTENT])
+        self.expect("init", "FROZEN", 0)
+        self.expect("verify", "CHECKS_PASS", 0)
+        self.assertEqual(self.read_json("verdict.json")["result"], "PASS")
+        self.write("report.txt", "changed")
+        self.expect("verify", "REPAIR", 1)
+        self.assertEqual(self.read_json("verdict.json")["result"], "FAIL")
+        result, code = self.invoke("verdict-check")
+        self.assertEqual(code, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

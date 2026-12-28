@@ -44,7 +44,8 @@ class WatchdogTests(unittest.TestCase):
 
     def invoke(self, tasks, expected_code, explicit_state=True):
         self.registry.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
-        cmd = [sys.executable, str(SCRIPT), str(self.registry), "--report", str(self.report)]
+        cmd = [sys.executable, str(SCRIPT), str(self.registry), "--report", str(self.report),
+               "--heartbeat", str(self.root / "heartbeat.json")]
         if explicit_state:
             cmd += ["--state", str(self.state)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
@@ -192,6 +193,39 @@ class WatchdogTests(unittest.TestCase):
         row = self.invoke([task], 2)["tasks"][0]
         self.assertEqual(row["status"], "STALE")
         self.assertTrue(row["escalate"])
+
+
+    def test_heartbeat_written_and_check_modes(self):
+        hb = self.root / "heartbeat.json"
+        task = self.task("ok", {"type": "cmd_exit0",
+                                "argv": [sys.executable, "-c", "pass"]})
+        self.invoke([task], 0)
+        self.assertTrue(hb.exists())
+        data = json.loads(hb.read_text(encoding="utf-8"))
+        self.assertEqual(data["tasks"], 1)
+        self.assertIn("checked_at", data)
+        # fresh -> exit 0
+        r = subprocess.run([sys.executable, str(SCRIPT), "--check-heartbeat",
+                            "--heartbeat", str(hb)],
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["status"], "OK")
+        # stale -> exit 1 FAIL
+        from datetime import datetime, timedelta, timezone
+        data["checked_at"] = (datetime.now(timezone.utc)
+                              - timedelta(hours=30)).isoformat()
+        hb.write_text(json.dumps(data), encoding="utf-8")
+        r = subprocess.run([sys.executable, str(SCRIPT), "--check-heartbeat",
+                            "--heartbeat", str(hb), "--max-age-hours", "26"],
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["status"], "FAIL")
+        # missing -> exit 1 FAIL
+        r = subprocess.run([sys.executable, str(SCRIPT), "--check-heartbeat",
+                            "--heartbeat", str(self.root / "nope.json")],
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["status"], "FAIL")
 
 
 if __name__ == "__main__":

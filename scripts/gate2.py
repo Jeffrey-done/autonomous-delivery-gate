@@ -179,12 +179,80 @@ HTTP_TYPES = {
 
 ALL_TYPES = FILE_TYPES | CMD_TYPES | HTTP_TYPES
 
+# Minimum-criteria templates per task type (roundtable action 2).
+# A contract that declares task_type must meet the floor for that type;
+# below the floor the contract is INVALID. Contracts without task_type
+# keep legacy behaviour for backward compatibility.
+CONTENT_FILE_TYPES = {
+    "file_contains",
+    "file_equals_json",
+    "ids_csv",
+    "json_path_equals",
+}
+TASK_TYPE_ALIASES = {
+    "file": "file", "文件": "file",
+    "service_deploy": "service_deploy", "服务部署": "service_deploy",
+    "部署": "service_deploy",
+    "account_claim": "account_claim", "账号领取": "account_claim",
+    "注册": "account_claim",
+    "scheduled_task": "scheduled_task", "定时任务": "scheduled_task",
+    "research": "research", "研究": "research",
+}
+TASK_TYPE_TEMPLATES = {
+    # type: (min_checks, description of the type-specific floor)
+    "file": (2, ">=1 file check and >=1 content-bearing file check "
+                "(file_contains/file_equals_json/ids_csv/json_path_equals)"),
+    "service_deploy": (2, ">=1 http_* or cmd_* real-entry check"),
+    "account_claim": (2, ">=1 http_* or cmd_* evidence check"),
+    "scheduled_task": (2, ">=1 file_fresh success-marker check or "
+                          "http_*/cmd_* entry check"),
+    "research": (2, ">=1 content-bearing file check and >=1 source "
+                    "criterion (check id containing 'source', or a "
+                    "file_contains criterion citing http/来源)"),
+}
+
+
+def enforce_task_type_template(task_type, checks):
+    """Raise Invalid if checks fall below the task-type floor."""
+    kinds = [rule["type"] for rule in checks]
+    min_checks, floor = TASK_TYPE_TEMPLATES[task_type]
+    require(
+        len(checks) >= min_checks,
+        "task_type_min_criteria:%s needs >=%d checks (%s)"
+        % (task_type, min_checks, floor),
+    )
+    if task_type == "file":
+        ok = (any(k in FILE_TYPES for k in kinds)
+              and any(k in CONTENT_FILE_TYPES for k in kinds))
+    elif task_type in ("service_deploy", "account_claim"):
+        ok = any(k in CMD_TYPES | HTTP_TYPES for k in kinds)
+    elif task_type == "scheduled_task":
+        ok = any(k == "file_fresh" or k in CMD_TYPES | HTTP_TYPES
+                 for k in kinds)
+    elif task_type == "research":
+        def is_source(rule):
+            if "source" in rule["id"].lower():
+                return True
+            if rule["type"] == "file_contains":
+                return any("http" in text or "来源" in text
+                           for text in rule.get("contains", []))
+            return False
+        ok = (any(k in CONTENT_FILE_TYPES for k in kinds)
+              and any(is_source(rule) for rule in checks))
+    else:  # pragma: no cover - aliases gate the values
+        ok = False
+    require(
+        ok,
+        "task_type_min_criteria:%s below floor (%s)" % (task_type, floor),
+    )
+
 RESERVED = {
     "contract.json",
     "freeze.json",
     "checkpoint.json",
     "summary.json",
     "approvals.json",
+    "verdict.json",
     "gate2.lock",
 }
 
@@ -753,7 +821,8 @@ def normalize_contract(obj):
     require(isinstance(obj, dict), "contract_must_be_object")
 
     require(
-        set(obj) <= {"goal", "task", "checks", "human"},
+        set(obj) <= {"goal", "task", "checks", "human",
+                     "task_type", "task_id", "period_hours"},
         "unexpected_contract_fields",
     )
 
@@ -827,11 +896,33 @@ def normalize_contract(obj):
         human_ids.add(item["id"])
         human.append(dict(item))
 
-    return {
+    contract = {
         "goal": goal,
         "checks": checks,
         "human": human,
     }
+
+    if "task_type" in obj:
+        raw_type = obj["task_type"]
+        require(
+            isinstance(raw_type, str) and raw_type in TASK_TYPE_ALIASES,
+            "unknown_task_type",
+        )
+        contract["task_type"] = TASK_TYPE_ALIASES[raw_type]
+        enforce_task_type_template(contract["task_type"], checks)
+
+    if "task_id" in obj:
+        require(valid_id(obj["task_id"]), "invalid_task_id")
+        contract["task_id"] = obj["task_id"]
+
+    if "period_hours" in obj:
+        require(
+            valid_number(obj["period_hours"]) and obj["period_hours"] > 0,
+            "invalid_period_hours",
+        )
+        contract["period_hours"] = obj["period_hours"]
+
+    return contract
 
 
 def load_contract(root):
@@ -1910,6 +2001,64 @@ def unblock_state(state, reason, actor=None):
     return record
 
 
+def write_verdict(root, contract, fingerprint, result):
+    """Persist the machine verdict of a verify run (roundtable action 7).
+
+    Written on every verify, PASS or FAIL, so a stale PASS can never
+    survive a later failing verification.
+    """
+    verdict = {
+        "task_id": contract.get("task_id") or root.name,
+        "contract_hash": fingerprint,
+        "verified_at": stamp(),
+        "result": "PASS" if result["status"] == "CHECKS_PASS" else "FAIL",
+        "status": result["status"],
+        "task_type": contract.get("task_type"),
+        "period_hours": contract.get("period_hours"),
+    }
+    save_json(root, "verdict.json", verdict)
+    return verdict
+
+
+def verdict_check(root, max_age_hours=None):
+    """Check a fresh PASS verdict exists for the current contract.
+
+    Returns (report, exit_code): 0 fresh PASS, 1 missing/stale/not PASS,
+    2 malformed or contract-hash mismatch.
+    """
+    contract, fingerprint = load_contract(root)
+    if max_age_hours is None:
+        max_age_hours = contract.get("period_hours") or 24
+    require(
+        valid_number(max_age_hours) and max_age_hours > 0,
+        "invalid_max_age_hours",
+    )
+    path = safe(root, "verdict.json")
+    if not path.exists():
+        return {"status": "VERDICT_MISSING", "task_id":
+                contract.get("task_id") or root.name}, 1
+    verdict = load_json(root, "verdict.json")
+    require(isinstance(verdict, dict), "invalid_verdict")
+    if verdict.get("contract_hash") != fingerprint:
+        return {"status": "VERDICT_HASH_MISMATCH",
+                "verdict": verdict}, 2
+    verified_at = parse_time(verdict.get("verified_at"))
+    require(verified_at is not None, "invalid_verdict_time")
+    age_hours = (utcnow() - verified_at).total_seconds() / 3600
+    fresh = 0 <= age_hours < max_age_hours
+    report = {
+        "status": "VERDICT_PASS" if (fresh and verdict.get("result") == "PASS")
+                  else "VERDICT_STALE_OR_FAIL",
+        "task_id": verdict.get("task_id"),
+        "result": verdict.get("result"),
+        "verified_at": verdict.get("verified_at"),
+        "age_hours": round(age_hours, 4),
+        "max_age_hours": max_age_hours,
+        "fresh": fresh,
+    }
+    return report, 0 if report["status"] == "VERDICT_PASS" else 1
+
+
 def build_result(
     contract,
     fingerprint,
@@ -2033,13 +2182,18 @@ def run_locked(
     expires_at=None,
     reason=None,
     actor=None,
+    max_age_hours=None,
 ):
     require(
-        mode in {"init", "verify", "status", "approve", "unblock"},
+        mode in {"init", "verify", "status", "approve", "unblock",
+                 "verdict-check"},
         "unsupported_operation",
     )
 
     contract, fingerprint = load_contract(root)
+
+    if mode == "verdict-check":
+        return verdict_check(root, max_age_hours=max_age_hours)
 
     if mode == "init":
         return initialize(root, contract, fingerprint)
@@ -2062,6 +2216,10 @@ def run_locked(
 
         result["operation"] = mode
         result["checks_executed"] = False
+        if mode == "verify":
+            # A blocked verify must overwrite any stale PASS verdict.
+            result["verdict"] = write_verdict(
+                root, contract, fingerprint, result)
 
         return result, code
 
@@ -2184,6 +2342,10 @@ def run_locked(
     if mode in {"verify", "approve", "unblock"}:
         save_json(root, "summary.json", result)
 
+    if mode == "verify":
+        result["verdict"] = write_verdict(
+            root, contract, fingerprint, result)
+
     return result, code
 
 
@@ -2271,6 +2433,13 @@ def build_parser():
         "--expires-at",
         help="ISO-8601 expiry including timezone, or UTC Z suffix",
     )
+
+    verdict = subparsers.add_parser(
+        "verdict-check",
+        help="Require a fresh PASS verdict.json for this contract",
+    )
+    verdict.add_argument("task", type=Path)
+    verdict.add_argument("--max-age-hours", type=float, default=None)
 
     unblock = subparsers.add_parser(
         "unblock",
