@@ -1,0 +1,4 @@
+{"tasks":[
+ {"id":"example-daily-report","title":"Example daily report","period_hours":24,"marker":{"type":"file_fresh","path":"reports/latest.md","max_age_hours":30},"self_heal":"none","escalate_after":2,"marker_status":"measured"},
+ {"id":"example-healthcheck","title":"Example healthcheck","period_hours":1,"marker":{"type":"http_status","url":"https://example.com","expected_status":200},"self_heal":"none","escalate_after":3,"marker_status":"pending"}
+]}

@@ -11,24 +11,22 @@
 ## 三层实现
 
 1. **Skill（软约束）** `SKILL.md`：开工写验收契约、关口清单、纠错沉淀、模型纪律。
-2. **检查程序（硬闸门）** `scripts/`：
-   - `gate.py`：冻结契约闸门（契约哈希、证据指纹、连败停机、人工关口），文件类交付用。
-   - `gate_check.py`：命令/HTTP/JSON/文件检查，FAIL 退出码 1，服务/部署类交付用。
-   - 报完成前必须跑，不过闸不许报完成——程序判，不是 agent 自评。
-3. **常驻层（建设中）**：任务台账+恢复控制器、定时任务注册表+独立看门狗。
+2. **统一闸门（硬判定）** `scripts/gate2.py`：一个裁判。冻结契约、文件/cmd/http/json/file_fresh 判据、重复失败 BLOCKED 真停机、人工批准范围+过期、证据对象。旧 `gate.py`/`gate_check.py` 保留兼容。
+3. **常驻保障（已完成）**：`scripts/watchdog.py` 定时任务注册表+成功标志+连败升级+自愈（示例见 `registry.example.json`）；`scripts/ledger.py` 任务台账+resume-check 恢复判断+人工推动/token 双指标。
+
+测试：`python3 -m unittest discover -s scripts -p 'test_*.py'` 共 104 项（gate2 72 + watchdog/ledger 14 + 旧 gate 18），全过。对抗评审与处置见 `adversarial-review.md` / `adversarial-disposition.md`。
 
 ## 用法
 
-文件类交付：
 ```bash
-python3 scripts/gate.py --help
-python3 scripts/test_gate.py   # 回归测试
-```
-
-服务类交付：写一份契约 JSON（checks 清单，每条机器可判），然后：
-```bash
-python3 scripts/gate_check.py contract.json
-# 全部 PASS 退出码 0；任一 FAIL 退出码 1，不得报完成
+# 任务目录写 contract.json 后冻结、执行、验证（退出码 0 才报完成，3 等人工批准，2 停机）
+python3 scripts/gate2.py init <task-dir>
+python3 scripts/gate2.py verify <task-dir>
+# 定时任务看门狗
+python3 scripts/watchdog.py registry.example.json
+# 长任务台账与恢复
+python3 scripts/ledger.py init <task-dir> --goal "..."
+python3 scripts/ledger.py resume-check <task-dir>
 ```
 
 ## 效果怎么量

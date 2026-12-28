@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+import argparse
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, build_opener
+
+
+TIMEOUT = 10
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+HTTP = build_opener(NoRedirect())
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(value, out, ensure_ascii=False, indent=2)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def argv_valid(argv):
+    return (
+        isinstance(argv, list)
+        and bool(argv)
+        and all(isinstance(arg, str) and "\0" not in arg for arg in argv)
+        and bool(argv[0])
+    )
+
+
+def hours_valid(value, minimum):
+    return (
+        type(value) in (int, float)
+        and math.isfinite(value)
+        and minimum(value)
+    )
+
+
+def validate_registry(registry):
+    if not isinstance(registry, dict) or not isinstance(registry.get("tasks"), list):
+        raise ValueError("registry must contain a tasks array")
+    seen = set()
+    for task in registry["tasks"]:
+        if not isinstance(task, dict):
+            raise ValueError("each task must be an object")
+        ident = task.get("id")
+        if not isinstance(ident, str) or not ident or ident in seen:
+            raise ValueError(f"invalid or duplicate task id: {ident!r}")
+        seen.add(ident)
+
+        def require(condition, message):
+            if not condition:
+                raise ValueError(f"{ident}: {message}")
+
+        require(isinstance(task.get("title"), str), "title must be a string")
+        require(hours_valid(task.get("period_hours"), lambda n: n > 0),
+                "period_hours must be positive")
+        limit = task.get("escalate_after")
+        require(type(limit) is int and limit >= 1,
+                "escalate_after must be a positive integer")
+        require(task.get("marker_status") in ("measured", "pending"),
+                "invalid marker_status")
+        heal = task.get("self_heal", "none")
+        require(
+            heal in ("none", "retry_hint") or
+            (isinstance(heal, dict) and heal.get("type") == "cmd"
+             and argv_valid(heal.get("argv"))),
+            "invalid self_heal",
+        )
+        # Pending markers may be placeholders until instrumentation is ready.
+        if task["marker_status"] == "pending":
+            continue
+        marker = task.get("marker")
+        require(isinstance(marker, dict), "marker must be an object")
+        kind = marker.get("type")
+        require(kind in ("file_fresh", "cmd_exit0", "http_status", "file_contains"),
+                "unknown marker type")
+        if kind in ("file_fresh", "file_contains"):
+            path = marker.get("path")
+            require(isinstance(path, str) and bool(path) and "\0" not in path,
+                    "invalid marker path")
+        if kind == "file_fresh":
+            require(hours_valid(marker.get("max_age_hours"), lambda n: n >= 0),
+                    "max_age_hours must be nonnegative")
+        elif kind == "file_contains":
+            require(isinstance(marker.get("text"), str), "text must be a string")
+        elif kind == "cmd_exit0":
+            require(argv_valid(marker.get("argv")), "invalid marker argv")
+        elif kind == "http_status":
+            url = marker.get("url")
+            expected = marker.get("expected_status")
+            require(isinstance(url, str) and url.startswith(("http://", "https://")),
+                    "url must be HTTP or HTTPS")
+            require(type(expected) is int and 100 <= expected <= 599,
+                    "invalid expected_status")
+    return registry["tasks"]
+
+
+def run_command(argv, base):
+    try:
+        result = subprocess.run(
+            argv, cwd=base, shell=False, timeout=TIMEOUT,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return result.returncode == 0, f"exit code {result.returncode}"
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {TIMEOUT}s"
+    except (OSError, ValueError) as exc:
+        return False, str(exc)
+
+
+def check_marker(marker, base):
+    kind = marker["type"]
+    try:
+        if kind == "file_fresh":
+            path = base / marker["path"]
+            age = max(0.0, (time.time() - path.stat().st_mtime) / 3600)
+            limit = marker["max_age_hours"]
+            return ("OK" if age <= limit else "STALE",
+                    f"mtime age {age:.3f}h; limit {limit}h")
+        if kind == "file_contains":
+            content = (base / marker["path"]).read_text(encoding="utf-8")
+            if marker["text"] in content:
+                return "OK", "text found"
+            return "FAIL", "text not found"
+        if kind == "cmd_exit0":
+            ok, detail = run_command(marker["argv"], base)
+            return ("OK" if ok else "FAIL"), detail
+        if kind == "http_status":
+            try:
+                with HTTP.open(marker["url"], timeout=TIMEOUT) as response:
+                    actual = response.status
+            except HTTPError as exc:
+                actual = exc.code
+                exc.close()
+            expected = marker["expected_status"]
+            return ("OK" if actual == expected else "FAIL",
+                    f"HTTP {actual}; expected {expected}")
+    except (OSError, ValueError, URLError) as exc:
+        return "FAIL", str(exc)
+    raise ValueError(f"unknown marker type: {kind!r}")
+
+
+def load_state(path, pending_counts=None):
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if pending_counts is not None:
+            pending_counts.clear()
+        return {}
+
+    counts = raw.get("consecutive_failures") if isinstance(raw, dict) else None
+    if not isinstance(counts, dict) or any(
+        type(count) is not int or count < 0 for count in counts.values()
+    ):
+        raise ValueError("invalid state: expected nonnegative consecutive_failures")
+
+    # Old state files do not contain pending_count.
+    pending = raw.get("pending_count", {})
+    if not isinstance(pending, dict) or any(
+        type(count) is not int or count < 0 for count in pending.values()
+    ):
+        raise ValueError("invalid state: expected nonnegative pending_count")
+
+    if pending_counts is not None:
+        pending_counts.clear()
+        pending_counts.update(pending)
+
+    return counts
+
+
+def run_watchdog(tasks, base, counts, pending_counts=None):
+    checked_at = datetime.now(timezone.utc).isoformat()
+    summary = dict(ok=0, stale=0, fail=0, pending=0, escalate=0)
+    results = []
+    next_counts = {}
+    next_pending_counts = {}
+
+    if pending_counts is None:
+        pending_counts = {}
+
+    for task in tasks:
+        ident = task["id"]
+        count = counts.get(ident, 0)
+        pending_count = 0
+        attempted = False
+        heal_result = None
+
+        if task["marker_status"] == "pending":
+            status, detail = "PENDING", "marker not yet measured"
+            pending_count = pending_counts.get(ident, 0) + 1
+        else:
+            # A marker, heal command, or recheck exception must not abort
+            # the remaining tasks in this watchdog run.
+            try:
+                status, detail = check_marker(task["marker"], base)
+                heal = task.get("self_heal", "none")
+                if status != "OK" and isinstance(heal, dict):
+                    attempted = True
+                    before = {"status": status, "detail": detail}
+                    command_ok, command_detail = run_command(heal["argv"], base)
+                    status, detail = check_marker(task["marker"], base)
+                    heal_result = {
+                        "before": before,
+                        "command_ok": command_ok,
+                        "command_detail": command_detail,
+                        "recheck_status": status,
+                    }
+                elif status != "OK" and heal == "retry_hint":
+                    detail += "; retry the task manually and rerun the watchdog"
+            except Exception as exc:
+                status = "FAIL"
+                detail = f"{type(exc).__name__}: {exc}"
+
+            count = 0 if status == "OK" else count + 1
+
+        if status == "PENDING":
+            escalate = pending_count >= task["escalate_after"]
+        else:
+            escalate = (
+                status in ("FAIL", "STALE")
+                and count >= task["escalate_after"]
+            )
+
+        next_counts[ident] = count
+        next_pending_counts[ident] = pending_count
+        summary[status.lower()] += 1
+        summary["escalate"] += int(escalate)
+        results.append({
+            "id": ident, "status": status, "detail": detail,
+            "consecutive_failures": count, "escalate": escalate,
+            "heal_attempted": attempted, "heal_result": heal_result,
+        })
+
+    # Preserve the original three-value return contract.
+    pending_counts.clear()
+    pending_counts.update(next_pending_counts)
+
+    report = {"checked_at": checked_at, "tasks": results, "summary": summary}
+    code = 2 if summary["escalate"] else int(bool(summary["fail"] or summary["stale"]))
+    return report, next_counts, code
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Check scheduled task markers.")
+    parser.add_argument("registry", type=Path)
+    parser.add_argument("--state", type=Path)
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args(argv)
+
+    try:
+        registry = args.registry.resolve()
+        state = args.state if args.state is not None else registry.with_name("state.json")
+        paths = [registry, state.resolve()]
+        if args.report is not None:
+            paths.append(args.report.resolve())
+        if len(set(paths)) != len(paths):
+            raise ValueError("registry, state, and report must use distinct paths")
+
+        # A separate, stable inode is required because atomic_json replaces
+        # the state file. Do not unlink the lock file after releasing it.
+        resolved_state = state.resolve()
+        lock_path = resolved_state.with_name(resolved_state.name + ".lock")
+        if lock_path.resolve() in paths:
+            raise ValueError("lock path must differ from registry, state, and report")
+
+        with lock_path.open("a+b") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("locked", file=sys.stderr)
+                return 2
+
+            tasks = validate_registry(json.loads(registry.read_text(encoding="utf-8")))
+            pending_counts = {}
+            counts = load_state(state, pending_counts)
+            report, counts, code = run_watchdog(
+                tasks, registry.parent, counts, pending_counts
+            )
+
+            atomic_json(state, {
+                "consecutive_failures": counts,
+                "pending_count": pending_counts,
+            })
+            if args.report is not None:
+                atomic_json(args.report, report)
+            print(json.dumps(report, ensure_ascii=False))
+            return code
+    except (OSError, ValueError, OverflowError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
