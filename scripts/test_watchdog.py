@@ -104,8 +104,13 @@ class WatchdogTests(unittest.TestCase):
             ["OK", "STALE", "FAIL", "OK", "FAIL", "OK", "FAIL",
              "OK", "OK", "FAIL", "OK"],
         )
-        self.assertEqual(report["summary"],
-                         dict(ok=6, stale=1, fail=4, pending=0, escalate=0))
+        summary = report["summary"]
+        self.assertEqual(
+            {k: summary[k] for k in ("ok", "stale", "fail", "pending", "escalate")},
+            dict(ok=6, stale=1, fail=4, pending=0, escalate=0))
+        self.assertEqual(summary["unclassified_pending"], 0)
+        self.assertEqual(summary["coverage"]["verified_over_total"], [6, 11])
+        self.assertEqual(summary["coverage"]["due_unobserved"], 5)
         self.assertTrue(self.state.is_file())
 
     def test_persistence_escalation_pending_and_reset(self):
@@ -119,7 +124,9 @@ class WatchdogTests(unittest.TestCase):
             stored = json.loads(self.state.read_text(encoding="utf-8"))
             self.assertEqual(stored["consecutive_failures"], {"job": expected})
 
-        pending = dict(task, marker_status="pending", marker=None)
+        pending = dict(task, marker_status="pending", marker=None,
+                       pending_class="OBSERVATION_GAP",
+                       pending_reason="ran but marker not collected")
         for _ in range(2):
             row = self.invoke([pending], 0)["tasks"][0]
             self.assertEqual(row["status"], "PENDING")
@@ -141,7 +148,10 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(self.invoke([task], 1)["tasks"][0]["consecutive_failures"], 1)
 
     def test_first_pending_run_keeps_zero(self):
-        row = self.invoke([self.task("p", None, marker_status="pending")], 0)["tasks"][0]
+        row = self.invoke([self.task(
+            "p", None, marker_status="pending", pending_class="NOT_DUE",
+            pending_reason="not due yet")], 0)["tasks"][0]
+        self.assertEqual(row["pending_class"], "NOT_DUE")
         self.assertEqual((row["status"], row["consecutive_failures"]), ("PENDING", 0))
 
     def test_heal_success_once_and_not_when_healthy(self):
@@ -226,6 +236,44 @@ class WatchdogTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 1)
         self.assertEqual(json.loads(r.stdout)["status"], "FAIL")
+
+
+class PendingClassTests(WatchdogTests):
+    def pending_task(self, ident, cls):
+        return self.task(ident, None, marker_status="pending",
+                         pending_class=cls, pending_reason="reason " + ident)
+
+    def test_five_classes_counted_and_dual_denominators(self):
+        ready = self.root / "ready.txt"
+        ready.write_text("x", encoding="utf-8")
+        tasks = [self.task("ok1", {"type": "file_fresh", "path": "ready.txt",
+                                   "max_age_hours": 26})]
+        tasks += [self.pending_task("p%d" % i, cls) for i, cls in enumerate(
+            ["NOT_DUE", "NO_SIGNAL", "NOT_EXERCISED",
+             "EXTERNAL_BLOCKED", "OBSERVATION_GAP", "NOT_DUE"])]
+        report = self.invoke(tasks, 0)
+        summary = report["summary"]
+        self.assertEqual(summary["pending"], 6)
+        self.assertEqual(summary["pending_by_class"], {
+            "NOT_DUE": 2, "NO_SIGNAL": 1, "NOT_EXERCISED": 1,
+            "EXTERNAL_BLOCKED": 1, "OBSERVATION_GAP": 1})
+        self.assertEqual(summary["unclassified_pending"], 0)
+        self.assertEqual(summary["coverage"]["verified_over_total"], [1, 7])
+        self.assertEqual(summary["coverage"]["due_executable_total"], 5)
+        self.assertEqual(summary["coverage"]["verified_over_due"], [1, 5])
+        self.assertEqual(summary["coverage"]["due_unobserved"], 4)
+
+    def test_unclassified_pending_rejected(self):
+        bad = self.task("bad", None, marker_status="pending",
+                        pending_reason="no class")
+        self.registry.write_text(json.dumps({"tasks": [bad]}),
+                                 encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), str(self.registry),
+             "--state", str(self.state), "--no-heartbeat"],
+            capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pending_class", result.stderr)
 
 
 if __name__ == "__main__":

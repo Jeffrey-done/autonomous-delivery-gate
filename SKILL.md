@@ -389,3 +389,34 @@ description: 自主交付统一规程。适用于需要实际执行、跨步骤�
 - Bombadil 属性探索只作补充证据源：须有可复用性质+安全隔离状态+固定用例未覆盖的序列风险才启动，限时、无 cron、不逐原型写规格；无违规只记「给定规格与预算内未发现反例」标 unproven，不计通过；inspect 只作排障不作验收出口。
 - 工具不替代 §16 证据门、gate2 或 §17.1 写授权；重放成功不产生授权。
 - 试点实证（2026-12-30，试点脚本）：Playwright 对真实页面 真实本地原型页面正常版 3/3 通过（约 2 秒/次），注入故障版在断言处被抓（pageerror 检出）；Bombadil headless-shell 包装 20 秒自主探索跑通、trace 182KB 未报违规（仅冒烟，探索增益未量化，试点 B 后排）；how 交接模板待下一次真实接手顺手试点（试点 C）。
+
+## 19. 阶段 1 可信观测（2026-12-31）
+
+纯文件/纯文本/标准格式，harness 无关：Python 3 标准库 + JSON/JSONL/Markdown，不依赖任何专有工具与注入；换任何能跑 Python 的环境可直接用。
+
+- **pending 五类**：registry 中 `marker_status: pending` 必须带 `pending_class`（NOT_DUE 未到期 / NO_SIGNAL 无成功信号设计 / NOT_EXERCISED 有判据未跑 / EXTERNAL_BLOCKED 外部阻塞 / OBSERVATION_GAP 已执行或状态存在但未采集，可带子类型 EXECUTION_UNKNOWN/RESULT_MISSING/RESULT_EXPIRED/RESULT_NOT_COLLECTED/RESULT_NOT_CORRELATED）+ `pending_reason`，watchdog 校验拒绝未分类；报告含 `pending_by_class`、`unclassified_pending` 与双分母覆盖（verified/total、verified/due、due_unobserved）。分类不等于治理完成，不强行归零、不改名。一次真实注册表的实查显示：分类能把「到期未验证」从总数里单独暴露出来，而未达标就是未达标，不因分类完成而宣称达标。
+- **证据分级 E0–E4**：E0 陈述（人工批准是授权非证据，同为 E0）/E1 局部动作（file_exists/file_fresh/cmd_exit0）/E2 产物满足局部要求（file_contains/file_equals_json/json_path_equals/ids_csv/cmd_contains）/E3 目标端终态回读（http_*）/E4 独立路径+排除关键假阳性，永不按判据类型自动授予。契约可声明 `claim_evidence_level`，超过判据最高等级判 INVALID（`claim_exceeds_evidence`）；五类模板证据下限 file E2/service_deploy E2/account_claim E2/scheduled_task E1/research E2（cmd 入口按类型封顶 E2，声明 E3 必须有 http_* 回读；评审中有意见主张 service/account 下限 E3，与已冻结校准集冲突未事后改，记分歧待下一轮契约版本裁决）。verify 结果与 verdict.json 带证据等级。已知边界：最高等级不证明每个声明义务都有对应证据（义务绑定未实现）。注：本仓 gate2 的证据等级代码同步在单独一轮进行，本节先行记录机制与口径。
+- **gate2 校准集 v2**：55 样本（回归 15+新留出 40，PASS20/FAIL25/INSUFFICIENT10），预期先冻结（sha256 存档）再跑，原始计数 TP20/FP3/TN32/FN0；3 FP 全为子串否定类（not ready/未完成/NOT PASS），归因契约表达力，未调参。构造者读过实现，非全盲。
+- **加密备份恢复演练**：解密到 0700 临时目录核数计时后清理明文，报告只记数字。一次演练结果：文件数与 MANIFEST 一致、密文 sha256 与清单一致、解密解包约 1 秒、明文已清理。边界：本机钥匙在场演练，未做独立环境恢复。
+- **薄执行器** `scripts/executor.py`：`begin` 执行前记 intent（action_id+幂等键+目标）、`finish` 执行后记 result（outcome=unknown 不关闭 intent）、中断后 `check`（ledger resume-check）发现未匹配 intent 判 `UNCERTAIN_SIDE_EFFECT`（退出码 3）要求先核对外部终态、`reconcile` 记录核对结论（happened/not_happened+证据）后才可继续，禁止盲目重跑。边界：intent 落盘前崩溃无痕；幂等键仅在目标系统支持或可按 key 回查时有效；同机同权限是纪律不是安全边界。
+
+## 20. 结构化反证与单一写入者（2026-12-31 公开帖评审：两路独立意见收敛）
+
+机制来源：公开分享的 conviction 提问与 Org Chart 拆权（只有 Lander 碰 main、Perf Demon 专岗），经两路独立评审、证据裁决后改写吸收；不复制原文与组织形态。
+
+### 20.1 结构化反证四问（conviction 的可证伪版，窄触发）
+- 触发：高影响、不可逆、或评审间存在重大分歧的拍板；日常评审不加，避免仪式化。
+- 收尾固定四问：①结论依赖的最脆弱假设 ②哪条现有证据最不利于结论 ③什么可观测事实出现时必须撤回 ④最低成本验证动作。允许答「未发现」，禁止为凑格式编造风险；反证须指向具体对象/证据/动作。
+- 不用「拿命担保」式高压措辞：模型无代价可担，激励不变，只可能诱发迎合或虚构风险；有效成分是被要求举证反驳。
+- 实验（2026-12-31，n=1 配对，证据弱）：同一 flawed 方案（pending 标志改调度完成清零）对照组与四问组均正确不采纳；四问组额外给出可观测撤回条件与最低成本验证，无编造噪音。固化验收：后续 5 次高影响评审至少 1 条「最脆弱假设」被后续证据证实需收窄/推翻结论，且噪音条数不高于无四问基线；达不到降级为可选。
+
+### 20.2 单一写入者（Lander 的机械版）
+- 规则：子代理/顾问只产出补丁、候选分支或报告；主干写入统一经集成者入口，入口校验授权+冻结契约+gate2 verdict+目标一致性，判定后内容变化原批准失效；成功/拒绝/例外全留痕。
+- 实现（本仓，2027-01-01）：`scripts/authz_guard.py` 事前授权守卫（批准绑定 action/target/environment/scope+批准人+有效期，缺失/畸形/过期/未生效/通配符/已撤销/不匹配一律 DENY 退出码 3，判定落脱敏 ledger，ledger 写失败时 ALLOW 降为拒绝；守卫不读取、不采信 gate2 verdict）；`scripts/guarded_push.py` 集成者入口（scope=`commit:<HEAD sha>` 内容绑定，判定后改内容原批准自动失效，DENY 零副作用不推送，ALLOW 后推送并在 ledger 追加结果行）；`hooks/pre-push` + `scripts/install_hooks.py` 把同一检查装到普通 `git push` 路径（安装的是守卫副本，改工作区副本不悄悄改变实际运行的守卫）；批准记录格式见 `approvals.example.json`。
+- 红队验收（2027-01-01，隔离实验）：守卫判定层 20 次绕过尝试（批准缺失/过期/通配符/scope 不符/撤销/畸形 JSON/目标·动作·环境不符/未生效/缺批准人/无时区时间/非列表/ledger 不可写/空 scope/有效期倒置/非对象记录/重放旧批准）20/20 DENY 且每次留可读拒绝记录，合法批准控制组 ALLOW，guarded_push 无批准 dry-run DENY。另一轮沙箱实推发现：某些运行环境会隔离 agent 写入的 .git/hooks，hook 在那种环境根本不执行、普通直推完全绕过——hook 层可用性取决于机器，不能默认宣称生效。
+- 边界定性（不夸大）：同机同 OS 身份下，直接 `git push --no-verify`、伪造批准文件、删/改 hook、无 hook 的新克隆直推等均可绕过；绕过提交落在远端但 ledger 无对应 ALLOW 行，属「篡改可见+拦截误操作」，不是权限隔离，不宣称不可绕过。补强顺序：①守卫/hook/批准文件移出 agent 可写路径或独立 OS 用户 ②仓库侧分支保护+独立写入身份（需仓库所有者账号侧操作，属关口）。未达标前本节标流程强制。
+
+### 20.3 不吸收
+- 性能专岗常设化：先建成本账本（检查耗时/token 记账 2 周），检查类耗时占比 >5% 且日跑任务 >3 个才开优化工单；局部加速倍数不代替端到端收益。
+- 方向/上线双线拆角色：保留双判据（该不该做/能不能发，前者不覆盖后者失败），不拆 agent；台账显示协调类推动占全部推动 ≥20% 连续四周再评估。
+- 归因纪律：不同口径的回滚率数字不作因果证据；团队规模效应不迁移单用户，瓶颈是观测覆盖不是并行度。

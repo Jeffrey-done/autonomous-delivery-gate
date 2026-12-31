@@ -14,7 +14,9 @@
 2. **统一闸门（硬判定）** `scripts/gate2.py`：一个裁判。冻结契约、文件/cmd/http/json/file_fresh 判据、重复失败 BLOCKED 真停机、人工批准范围+过期、证据对象。旧 `gate.py`/`gate_check.py` 保留兼容。
 3. **常驻保障（已完成）**：`scripts/watchdog.py` 定时任务注册表+成功标志+连败升级+自愈（示例见 `registry.example.json`）；`scripts/ledger.py` 任务台账+resume-check 恢复判断+人工推动/token 双指标。
 
-测试：`python3 -m unittest discover -s scripts -p 'test_*.py'` 共 104 项（gate2 72 + watchdog/ledger 14 + 旧 gate 18），全过。对抗评审与处置见 `adversarial-review.md` / `adversarial-disposition.md`。
+测试：`python3 -m unittest discover -s scripts -p 'test_*.py'` 共 145 项，全过。
+
+单一写入者守卫（SKILL §20.2）：`scripts/guarded_push.py` 是主干写入的集成者入口，推送前经 `scripts/authz_guard.py` 事前授权检查（批准绑定 action/target/environment/`commit:<sha>`，无批准 DENY 零副作用，判定落 ledger）；`hooks/pre-push` + `scripts/install_hooks.py` 把同一检查装到普通 `git push` 路径。同 OS 身份下这是纪律+篡改可见，不是权限隔离，边界见 SKILL §20.2。对抗评审与处置见 `adversarial-review.md` / `adversarial-disposition.md`。
 
 ## 用法
 
@@ -27,6 +29,9 @@ python3 scripts/watchdog.py registry.example.json
 # 长任务台账与恢复
 python3 scripts/ledger.py init <task-dir> --goal "..."
 python3 scripts/ledger.py resume-check <task-dir>
+# 单一写入者：授权守卫推送（批准格式见 approvals.example.json）
+python3 scripts/guarded_push.py --repo . --target owner/name --approvals approvals.json --ledger authz-ledger.jsonl
+python3 scripts/install_hooks.py --repo . --target owner/name --approvals approvals.json --ledger authz-ledger.jsonl
 ```
 
 ## 效果怎么量

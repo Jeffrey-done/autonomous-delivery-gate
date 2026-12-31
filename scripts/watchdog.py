@@ -16,6 +16,22 @@ from urllib.request import HTTPRedirectHandler, build_opener
 
 TIMEOUT = 10
 
+# Pending five-class taxonomy (stage-1 trusted observability).
+# NOT_DUE: first run window not reached. NO_SIGNAL: no success signal
+# was ever designed. NOT_EXERCISED: criterion exists, never run.
+# EXTERNAL_BLOCKED: dependency/device unavailable. OBSERVATION_GAP:
+# it ran / state exists, but the observation was not collected locally.
+# Pending is classified, never renamed away or forced to zero.
+PENDING_CLASSES = (
+    "NOT_DUE", "NO_SIGNAL", "NOT_EXERCISED",
+    "EXTERNAL_BLOCKED", "OBSERVATION_GAP",
+)
+# OBSERVATION_GAP subtypes: execution unknown is not "it ran".
+PENDING_SUBTYPES = (
+    "EXECUTION_UNKNOWN", "RESULT_MISSING", "RESULT_EXPIRED",
+    "RESULT_NOT_COLLECTED", "RESULT_NOT_CORRELATED",
+)
+
 # Dead-man switch: every completed run stamps this file; healthcheck
 # calls --check-heartbeat so a silently dead watchdog is itself caught.
 DEFAULT_HEARTBEAT = Path.home() / ".cache" / "watchdog-heartbeat.json"
@@ -126,8 +142,16 @@ def validate_registry(registry):
              and argv_valid(heal.get("argv"))),
             "invalid self_heal",
         )
-        # Pending markers may be placeholders until instrumentation is ready.
         if task["marker_status"] == "pending":
+            require(task.get("pending_class") in PENDING_CLASSES,
+                    "pending task must carry a valid pending_class "
+                    "(one of %s)" % "/".join(PENDING_CLASSES))
+            require(isinstance(task.get("pending_reason"), str)
+                    and bool(task["pending_reason"].strip()),
+                    "pending task must carry a pending_reason")
+            require(task.get("pending_subtype") in (None,)
+                    + PENDING_SUBTYPES,
+                    "invalid pending_subtype")
             continue
         marker = task.get("marker")
         require(isinstance(marker, dict), "marker must be an object")
@@ -232,6 +256,7 @@ def load_state(path, pending_counts=None):
 def run_watchdog(tasks, base, counts, pending_counts=None):
     checked_at = datetime.now(timezone.utc).isoformat()
     summary = dict(ok=0, stale=0, fail=0, pending=0, escalate=0)
+    pending_by_class = {name: 0 for name in PENDING_CLASSES}
     results = []
     next_counts = {}
     next_pending_counts = {}
@@ -247,7 +272,10 @@ def run_watchdog(tasks, base, counts, pending_counts=None):
         heal_result = None
 
         if task["marker_status"] == "pending":
-            status, detail = "PENDING", "marker not yet measured"
+            status = "PENDING"
+            detail = "pending_class=%s; %s" % (
+                task["pending_class"], task["pending_reason"])
+            pending_by_class[task["pending_class"]] += 1
             pending_count = pending_counts.get(ident, 0) + 1
         else:
             # A marker, heal command, or recheck exception must not abort
@@ -288,6 +316,8 @@ def run_watchdog(tasks, base, counts, pending_counts=None):
         summary["escalate"] += int(escalate)
         results.append({
             "id": ident, "status": status, "detail": detail,
+            "pending_class": task.get("pending_class")
+            if status == "PENDING" else None,
             "consecutive_failures": count, "escalate": escalate,
             "heal_attempted": attempted, "heal_result": heal_result,
         })
@@ -296,6 +326,31 @@ def run_watchdog(tasks, base, counts, pending_counts=None):
     pending_counts.clear()
     pending_counts.update(next_pending_counts)
 
+    # Dual denominators: never report only the flattering one.
+    # due_executable excludes NOT_DUE; due_unobserved counts tasks that
+    # are due (or overdue) yet have no valid observation this run.
+    total = len(tasks)
+    not_due = pending_by_class["NOT_DUE"]
+    due_total = total - not_due
+    due_unobserved = (summary["pending"] - not_due
+                      + summary["stale"] + summary["fail"])
+    summary["pending_by_class"] = pending_by_class
+    summary["unclassified_pending"] = 0  # validation rejects unclassified
+    summary["coverage"] = {
+        "verified": summary["ok"],
+        "total": total,
+        "verified_over_total": [summary["ok"], total],
+        "due_executable_total": due_total,
+        "verified_over_due": [summary["ok"], due_total],
+        # due_unobserved kept for compatibility; precisely it is
+        # due-not-verified. Split: pending due (no observation),
+        # stale (no current valid observation), fail (observed fail).
+        "due_unobserved": due_unobserved,
+        "due_not_verified": due_unobserved,
+        "due_pending_no_observation": summary["pending"] - not_due,
+        "due_stale": summary["stale"],
+        "due_observed_fail": summary["fail"],
+    }
     report = {"checked_at": checked_at, "tasks": results, "summary": summary}
     code = 2 if summary["escalate"] else int(bool(summary["fail"] or summary["stale"]))
     return report, next_counts, code

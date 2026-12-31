@@ -43,7 +43,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(
             self.initialize(),
             {"goal": "发布日报", "events": 1, "last_type": "init",
-             "state": "in_progress"},
+             "state": "in_progress", "due_at": None},
         )
         contract = (self.directory / "CONTRACT.md").read_text(encoding="utf-8")
         for text in ("发布日报", "验收判据", "关口"):
@@ -129,18 +129,137 @@ class LedgerTests(unittest.TestCase):
 
     def test_metrics(self):
         self.initialize()
-        self.assertEqual(self.invoke("metrics", "--push", "2", "--tokens", "110"),
-                         {"push": 2, "tokens": 110, "metrics_events": 1})
+        # push>0 without --reason is rejected (caliber v1: reason required)
+        self.assertNotEqual(
+            self.raw("metrics", "--push", "2", "--tokens", "110").returncode, 0)
+        # reason counts must sum to push; unknown code rejected
+        self.assertNotEqual(self.raw(
+            "metrics", "--push", "2", "--tokens", "1",
+            "--reason", "M1:1").returncode, 0)
+        self.assertNotEqual(self.raw(
+            "metrics", "--push", "1", "--tokens", "1",
+            "--reason", "X9").returncode, 0)
+        first = self.invoke("metrics", "--push", "2", "--tokens", "110",
+                            "--reason", "M1:1", "--reason", "E1:1",
+                            "--mixed", "1")
+        self.assertEqual((first["push"], first["tokens"],
+                          first["metrics_events"], first["mixed_review"],
+                          first["classification_coverage"]),
+                         (2, 110, 1, 1, 1.0))
+        self.assertEqual(first["push_by_reason"]["M1"], 1)
         self.append("note", "between metrics")
-        self.assertEqual(self.invoke("metrics", "--push", "1", "--tokens", "25"),
-                         {"push": 3, "tokens": 135, "metrics_events": 2})
+        second = self.invoke("metrics", "--push", "1", "--tokens", "25",
+                             "--reason", "U1")
+        self.assertEqual((second["push"], second["tokens"],
+                          second["metrics_events"]), (3, 135, 2))
         self.assertEqual(self.invoke("status")["last_type"], "metrics")
         self.assertEqual(self.invoke("status")["events"], 4)
         lines = [json.loads(line) for line in self.path.read_bytes().splitlines()]
-        self.assertEqual(lines[-1]["data"], {"push": 1, "tokens": 25})
+        self.assertEqual(lines[-1]["data"],
+                         {"push": 1, "tokens": 25, "reasons": {"U1": 1},
+                          "mixed": 0, "caliber": "v1", "incremental": True})
         result = self.raw("metrics", "--push", "-1", "--tokens", "1")
         self.assertNotEqual(result.returncode, 0)
+        # push=0 with a reason is rejected
+        self.assertNotEqual(self.raw(
+            "metrics", "--push", "0", "--tokens", "1",
+            "--reason", "M1").returncode, 0)
         self.assertEqual(self.invoke("status")["events"], 4)
+
+    def _task(self, name, due_at=None):
+        directory = self.directory.parent / name
+        args = [sys.executable, "-X", "utf8", str(SCRIPT), "init",
+                str(directory), "--goal", name]
+        if due_at:
+            args += ["--due-at", due_at]
+        result = subprocess.run(args, capture_output=True, encoding="utf-8",
+                                timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return directory
+
+    def _run(self, directory, command, *args):
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPT), command,
+             str(directory), *args],
+            capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_report_sample_matches_hand_computation(self):
+        # Same constructed sample as the pre-landing prototype:
+        # 4 tasks, push 10, user_messages 84 -> 11.90%, one per 8.4,
+        # 250/100 tasks, pushed share 75%, due 2 verified-done 1 -> 50%.
+        a = self._task("a", "2020-01-01T00:00:00Z")
+        self._run(a, "metrics", "--push", "3", "--tokens", "100",
+                  "--reason", "M1:2", "--reason", "E1:1", "--mixed", "1")
+        self._run(a, "append", "--type", "verify", "--msg", "ok",
+                  "--data", '{"result": "PASS"}')
+        self._run(a, "append", "--type", "done", "--msg", "done")
+        b = self._task("b", "2020-01-01T00:00:00Z")
+        self._run(b, "metrics", "--push", "2", "--tokens", "50",
+                  "--reason", "V1:1", "--reason", "U1:1")
+        c = self._task("c", "2999-01-01T00:00:00Z")
+        self._run(c, "metrics", "--push", "0", "--tokens", "10")
+        d = self._task("d")
+        self._run(d, "metrics", "--push", "5", "--tokens", "200",
+                  "--reason", "E2:3", "--reason", "N1:1", "--reason", "H1:1")
+        self._run(d, "append", "--type", "done", "--msg", "self-reported")
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPT), "report",
+             str(a), str(b), str(c), str(d), "--user-messages", "84"],
+            capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        r = json.loads(result.stdout)
+        self.assertEqual(r["caliber"], "v1")
+        self.assertEqual((r["tasks"], r["push_total"], r["tokens"],
+                          r["mixed_review"]), (4, 10, 360, 1))
+        self.assertAlmostEqual(r["push_rate"], 10 / 84)
+        self.assertAlmostEqual(r["one_per_user_messages"], 8.4)
+        self.assertEqual(r["push_by_reason"],
+                         {"M1": 2, "M2": 0, "E1": 1, "E2": 3, "V1": 1,
+                          "V2": 0, "N1": 1, "D1": 0, "H1": 1, "U1": 1})
+        self.assertEqual(r["classification_coverage"], 1.0)
+        self.assertAlmostEqual(r["unknown_share_of_classified"], 0.1)
+        ag = r["anti_gaming"]
+        self.assertEqual(ag["pushes_per_100_tasks"], 250.0)
+        self.assertEqual((ag["pushed_tasks"], ag["pushed_task_share"]),
+                         (3, 0.75))
+        self.assertEqual((ag["due_tasks"], ag["due_completed_verified"],
+                          ag["due_completion_rate"]), (2, 1, 0.5))
+        self.assertEqual(ag["due_unknown_tasks"], 1)
+        self.assertEqual(ag["due_coverage"], 0.75)
+        self.assertAlmostEqual(r["mixed_share_of_push_plus_mixed"], 1 / 11)
+        self.assertEqual(r["tasks_without_metrics"], 0)
+        # denominator smaller than numerator = window mismatch, rejected
+        bad = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPT), "report",
+             str(a), "--user-messages", "2"],
+            capture_output=True, encoding="utf-8", timeout=20)
+        self.assertNotEqual(bad.returncode, 0)
+        # duplicate directory rejected (no double counting)
+        dup = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPT), "report",
+             str(a), str(a), "--user-messages", "84"],
+            capture_output=True, encoding="utf-8", timeout=20)
+        self.assertNotEqual(dup.returncode, 0)
+
+    def test_report_legacy_unclassified_not_relabelled(self):
+        self.initialize()
+        with self.path.open("ab") as out:
+            out.write(json.dumps(
+                {"at": "2026-12-01T00:00:00+00:00", "type": "metrics",
+                 "msg": "legacy", "data": {"push": 4, "tokens": 9}}
+            ).encode() + b"\n")
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPT), "report",
+             str(self.directory), "--user-messages", "40"],
+            capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        r = json.loads(result.stdout)
+        self.assertEqual(r["legacy_unclassified_push"], 4)
+        self.assertEqual(r["classification_coverage"], 0.0)
+        self.assertEqual(r["push_by_reason"]["U1"], 0)
+        self.assertAlmostEqual(r["push_rate"], 0.1)
 
     def test_concurrent_appends_do_not_lose_or_mix_lines(self):
         self.initialize()

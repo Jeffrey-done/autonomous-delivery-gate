@@ -1,0 +1,40 @@
+#!/bin/sh
+# pre-push authorization guard (SKILL §20.2 single-writer).
+# Installed into .git/hooks by scripts/install_hooks.py together with a
+# copy of authz_guard.py, so editing the repo copy does not silently
+# change the installed guard (reinstall is a visible, deliberate act).
+#
+# For every ref being pushed (deletions excluded) the approval must bind
+#   action=repo-push  target=<git config authz.target>
+#   environment=<git config authz.environment, default local-machine>
+#   scope=commit:<local sha>   (content-bound; post-approval changes deny)
+# Approvals/ledger paths come from git config authz.approvals /
+# authz.ledger; AUTHZ_* environment variables override them (that
+# override is itself a known same-user bypass, see SKILL §20.2).
+# Any DENY aborts the push before anything leaves the machine.
+set -u
+hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+guard="$hook_dir/authz_guard.py"
+[ -f "$guard" ] || guard="$(git rev-parse --show-toplevel)/scripts/authz_guard.py"
+
+target=${AUTHZ_TARGET:-$(git config --get authz.target || true)}
+environment=${AUTHZ_ENVIRONMENT:-$(git config --get authz.environment || echo local-machine)}
+approvals=${AUTHZ_APPROVALS:-$(git config --get authz.approvals || echo "$HOME/.config/autonomous-delivery-gate/approvals.json")}
+ledger=${AUTHZ_LEDGER:-$(git config --get authz.ledger || echo "$HOME/.local/state/autonomous-delivery-gate/authz-ledger.jsonl")}
+
+if [ -z "$target" ]; then
+  echo "authz: DENY authz.target not configured (fail-closed)" >&2
+  exit 3
+fi
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue  # ref deletion: not a content write
+  if ! python3 "$guard" --action repo-push --target "$target" \
+        --environment "$environment" --scope "commit:$local_sha" \
+        --approvals "$approvals" --ledger "$ledger"; then
+    echo "authz: DENY push of $local_ref ($local_sha) blocked" >&2
+    status=3
+  fi
+done
+exit $status
